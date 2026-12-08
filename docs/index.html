@@ -72,8 +72,8 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-<script>window.__APP_VERSION = "3.12.0";
-window.__APP_BUILD = "2026-11-24";
+<script>window.__APP_VERSION = "3.13.0";
+window.__APP_BUILD = "2026-12-08";
 // ─── SUPABASE ────────────────────────────────────────────────
 const SUPABASE_URL = "https://jcvvpzcczbewduiexuri.supabase.co";
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpjdnZwemNjemJld2R1aWV4dXJpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkyOTExMTIsImV4cCI6MjA5NDg2NzExMn0.m0fvpAJk1EfF-wcSDOJ3qA6YEP_h0dYEOC9F7Onn0ZE";
@@ -2366,6 +2366,249 @@ function BlocAlertesAbsences({ eleves, appels }) {
     h("div", { style: { display: "flex", flexDirection: "column", gap: 10 } },
       liste.map(a => h(CarteAlerteAbsences, { key: a.eleve.id, eleve: a.eleve, dates: a.dates, palier: a.palier, refDate: ref }))));
 }
+// ─── MESSAGE À TOUS LES PARENTS D'UN CRÉNEAU ─────────────────
+// Le professeur est absent ce soir : chaque famille du groupe doit le savoir
+// avant 18 h. L'application rédige le message et ouvre WhatsApp chez chaque
+// parent, l'un après l'autre ; il ne reste qu'à appuyer sur Envoyer.
+//
+// Pourquoi un parent à la fois : un lien wa.me ne vise qu'un seul numéro, et
+// WhatsApp n'offre aucun envoi groupé sans abonnement professionnel payant.
+// Pour qui a déjà un groupe WhatsApp des parents, « Copier le message » suffit.
+//
+// Partis pris :
+//  · un foyer reçoit un seul message, même avec deux enfants dans le groupe ;
+//  · le texte est neutre (« l'absence du professeur ») : un collègue peut
+//    l'utiliser pour son propre groupe ;
+//  · les envois cochés sont mémorisés sur l'appareil, par groupe et par date,
+//    pour reprendre où l'on s'était arrêté.
+
+// « 18:00 » → « 18 h », « 18:30 » → « 18 h 30 ».
+const heureTxt = hhmm => {
+  const [hh, mm] = String(hhmm || "").split(":");
+  if (!hh) return "";
+  const m = Number(mm) || 0;
+  return `${Number(hh)}\u00a0h${m ? "\u00a0" + String(m).padStart(2, "0") : ""}`;
+};
+
+// « ce soir », « demain », « le jeudi 10 décembre ».
+const quandTxt = (date, hd, ref = todayStr()) => {
+  if (date === ref) return Number(String(hd || "").split(":")[0]) >= 17 ? "ce soir" : "aujourd'hui";
+  if (date === addJours(ref, 1)) return "demain";
+  return "le " + new Date(date + "T00:00:00").toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" });
+};
+
+const creneauTxt = (g, date, ref) => {
+  const horaire = g.hd && g.hf ? ` de ${heureTxt(g.hd)} à ${heureTxt(g.hf)}` : "";
+  return `${quandTxt(date, g.hd, ref)}${horaire}`;
+};
+
+const matiereTxt = g => String(g.matiere || "").toLowerCase() || "soutien";
+
+// Les modèles. `report` n'est utilisé que pour « reporté ».
+const MODELES_MESSAGE_GROUPE = [
+  { k: "annule", l: "Cours annulé" },
+  { k: "remplace", l: "Prof remplacé" },
+  { k: "reporte", l: "Cours reporté" },
+  { k: "libre", l: "Message libre" }
+];
+
+// `prof` : le nom tel que les parents le connaissent (« M. Amara »). Vide, le
+// message parle du professeur sans le nommer.
+const absenceDe = prof => (prof && prof.trim() ? `de ${prof.trim()}` : "du professeur");
+
+const corpsMessageGroupe = (modele, g, date, report, ref, prof) => {
+  const cours = `le cours de ${matiereTxt(g)} prévu ${creneauTxt(g, date, ref)}`;
+  const qui = prof && prof.trim() ? prof.trim() : "Le professeur habituel";
+  if (modele === "annule") return `En raison de l'absence ${absenceDe(prof)}, ${cours} est annulé.\n\nLa séance n'est pas facturée. Nous reviendrons vers vous si un rattrapage est possible.\n\nMerci de votre compréhension.`;
+  if (modele === "remplace") return `${qui} sera absent : ${cours} est maintenu et sera assuré par un autre professeur de Boost'Étude.\n\nRien ne change pour vous : même lieu, mêmes horaires.`;
+  if (modele === "reporte") return `En raison de l'absence ${absenceDe(prof)}, ${cours} est reporté${report && report.trim() ? ` au ${report.trim()}` : ""}.\n\nMerci de nous confirmer la présence de votre enfant.`;
+  return "";
+};
+
+// Nom proposé par défaut : le nom affiché du groupe, sinon le compte assigné.
+const profDuGroupe = (g, profs) => {
+  if (g.profText && g.profText.trim()) return g.profText.trim();
+  const p = (profs || []).find(x => x.id === g.profId);
+  return p ? `${p.prenom || ""} ${p.nom || ""}`.trim() : "";
+};
+
+// Un foyer par numéro (ou adresse) : deux frères du même groupe ne valent qu'un
+// message. On garde les prénoms pour l'affichage.
+const foyersDuGroupe = (g, elevesMap) => {
+  const par = new Map();
+  (g.eids || []).forEach(eid => {
+    const e = elevesMap[eid];
+    if (!e || e.actif === false) return;
+    const cle = cleFoyer(e) || "e:" + e.id;
+    if (!par.has(cle)) par.set(cle, { cle, eleve: e, prenoms: [] });
+    par.get(cle).prenoms.push(e.prenom);
+  });
+  return Array.from(par.values()).sort((a, b) => a.prenoms[0].localeCompare(b.prenoms[0], "fr"));
+};
+
+const messageGroupePourFoyer = (eleve, corps) =>
+  `${salut(eleve)},\n\n${String(corps || "").trim()}\n\n${signatureBoost}`;
+
+const lienWhatsAppFoyer = (eleve, corps) =>
+  `https://wa.me/${telWhatsApp(eleve.tel)}?text=${encodeURIComponent(messageGroupePourFoyer(eleve, corps))}`;
+
+const cleEnvoisGroupe = (gid, date) => `bo:msg-groupe:${gid}:${date}`;
+
+function FenetreMessageGroupe({ groupe, elevesMap, profs, dateInitiale, onClose }) {
+  const ref = todayStr();
+  const [prof, setProf] = useState(() => profDuGroupe(groupe, profs));
+  const [date, setDate] = useState(dateInitiale && dateInitiale >= ref ? dateInitiale : ref);
+  const [modele, setModele] = useState("annule");
+  const [report, setReport] = useState("");
+  const [corps, setCorps] = useState(() => corpsMessageGroupe("annule", groupe, dateInitiale && dateInitiale >= ref ? dateInitiale : ref, "", ref, profDuGroupe(groupe, profs)));
+  const [modifie, setModifie] = useState(false);
+  const [envoyes, setEnvoyes] = useState(() => Local.lire(cleEnvoisGroupe(groupe.id, date), []));
+  const [copie, setCopie] = useState(false);
+
+  // Changer de modèle, de date ou de report réécrit le texte — sauf si Fouad
+  // l'a retouché à la main pour un message libre.
+  const regenerer = (m, d, r, pr = prof) => {
+    if (m === "libre") { if (!modifie) setCorps(""); return; }
+    setCorps(corpsMessageGroupe(m, groupe, d, r, ref, pr));
+    setModifie(false);
+  };
+  const choisirModele = m => { setModele(m); regenerer(m, date, report); };
+  const choisirDate = d => {
+    if (!d) return;
+    setDate(d);
+    setEnvoyes(Local.lire(cleEnvoisGroupe(groupe.id, d), []));
+    if (modele !== "libre") regenerer(modele, d, report);
+  };
+  const changerProf = pr => { setProf(pr); if (modele !== "libre") regenerer(modele, date, report, pr); };
+  const changerReport = r => { setReport(r); if (modele === "reporte") regenerer("reporte", date, r); };
+
+  const foyers = foyersDuGroupe(groupe, elevesMap);
+  const joignables = foyers.filter(f => telWhatsApp(f.eleve.tel).length >= 10);
+  const sansNumero = foyers.filter(f => telWhatsApp(f.eleve.tel).length < 10);
+  const nbFaits = joignables.filter(f => envoyes.includes(f.cle)).length;
+  const vide = !String(corps || "").trim();
+
+  const marquer = (cle, oui) => {
+    const l = oui ? Array.from(new Set([...envoyes, cle])) : envoyes.filter(c => c !== cle);
+    setEnvoyes(l);
+    Local.ecrire(cleEnvoisGroupe(groupe.id, date), l);
+  };
+
+  const copierMessage = () => {
+    const txt = `Bonjour à tous,\n\n${String(corps || "").trim()}\n\n${signatureBoost}`;
+    const fait = () => { setCopie(true); setTimeout(() => setCopie(false), 2000); };
+    try {
+      if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(txt).then(fait).catch(() => {}); return; }
+      const ta = document.createElement("textarea");
+      ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      document.execCommand("copy"); document.body.removeChild(ta); fait();
+    } catch (e) {}
+  };
+
+  const puce = actif => ({
+    background: actif ? C.navy : C.surface, color: actif ? "#fff" : C.texte,
+    border: `1px solid ${actif ? C.navy : C.bord}`, borderRadius: 20, padding: "7px 13px",
+    fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit"
+  });
+  const champ = {
+    width: "100%", background: "transparent", border: `1px solid ${C.bord}`, borderRadius: 8,
+    padding: "10px 12px", color: C.texte, fontSize: 16, fontFamily: "inherit", outline: "none",
+    boxSizing: "border-box", colorScheme: "light"
+  };
+
+  return h("div", {
+    onClick: e => e.target === e.currentTarget && onClose(),
+    style: { position: "fixed", inset: 0, zIndex: 500, background: C.voile, display: "flex", alignItems: "flex-end" }
+  },
+    h("div", {
+      style: {
+        width: "100%", background: C.surface, borderRadius: "18px 18px 0 0",
+        padding: "22px 18px 44px", maxHeight: "92vh", overflowY: "auto", border: `1px solid ${C.bord}`,
+        boxSizing: "border-box"
+      }
+    },
+      h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14 } },
+        h("div", null,
+          h("div", { style: { fontSize: 19, fontWeight: 800, color: C.texte, fontFamily: FD } }, "📢 Prévenir les parents"),
+          h("div", { style: { fontSize: 12.5, color: C.gray, marginTop: 2 } },
+            groupe.nom, " • ", groupe.matiere, " • ", horaireLabel(groupe).replace("🕐 ", ""))),
+        h("button", {
+          onClick: onClose, "aria-label": "Fermer",
+          style: { background: "none", border: "none", fontSize: 22, color: C.gray, cursor: "pointer", lineHeight: 1 }
+        }, "✕")),
+
+      h(Lbl, { text: "Séance concernée" }),
+      h("input", { type: "date", value: date, min: ref, onChange: e => choisirDate(e.target.value), style: champ }),
+      h("div", { style: { fontSize: 12.5, color: C.gray, margin: "6px 0 14px" } }, "📅 ", creneauTxt(groupe, date, ref)),
+
+      h(Lbl, { text: "Professeur absent (tel que les parents le connaissent)" }),
+      h("input", { type: "text", value: prof, placeholder: "ex. M. Amara", onChange: e => changerProf(e.target.value), style: { ...champ, marginBottom: 14 } }),
+
+      h(Lbl, { text: "Motif" }),
+      h("div", { style: { display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 } },
+        MODELES_MESSAGE_GROUPE.map(m => h("button", { key: m.k, onClick: () => choisirModele(m.k), style: puce(modele === m.k) }, m.l))),
+      modele === "reporte" && h("div", { style: { marginBottom: 12 } },
+        h(Lbl, { text: "Nouvelle date et heure" }),
+        h("input", { type: "text", value: report, placeholder: "ex. samedi 12 décembre, 10 h", onChange: e => changerReport(e.target.value), style: champ })),
+
+      h(Lbl, { text: "Message (modifiable)" }),
+      h("div", { style: { fontSize: 12, color: C.gray, margin: "2px 0 6px" } }, `${salut(foyers[0] ? foyers[0].eleve : null)},  ← ajouté pour chaque parent`),
+      h("textarea", {
+        value: corps, rows: 7,
+        placeholder: "Écrivez votre message aux parents…",
+        onChange: e => { setCorps(e.target.value); setModifie(true); },
+        style: { ...champ, fontSize: 15, lineHeight: 1.5, resize: "vertical" }
+      }),
+      h("div", { style: { fontSize: 12, color: C.gray, margin: "4px 0 16px" } }, "… puis la signature « ", signatureBoost, " »."),
+
+      h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8 } },
+        h(Lbl, { text: `Parents (${joignables.length})` }),
+        h("span", { style: { fontSize: 12.5, fontWeight: 700, color: nbFaits === joignables.length && joignables.length ? C.green : C.gray } },
+          `${nbFaits}/${joignables.length} envoyé${nbFaits > 1 ? "s" : ""}`)),
+      h("div", { style: { fontSize: 11.5, color: C.gray, marginBottom: 10, lineHeight: 1.5 } },
+        "WhatsApp s'ouvre chez chaque parent avec le message déjà écrit : appuyez sur Envoyer, puis revenez ici pour le suivant."),
+
+      foyers.length === 0 && h("div", { style: { color: C.gray, fontSize: 13, padding: "12px 0" } }, "Aucun élève inscrit dans ce groupe."),
+
+      h("div", { style: { display: "flex", flexDirection: "column", gap: 8 } },
+        joignables.map(f => {
+          const fait = envoyes.includes(f.cle);
+          return h("div", {
+            key: f.cle,
+            style: {
+              display: "flex", alignItems: "center", gap: 10, padding: "10px 12px", borderRadius: 12,
+              background: fait ? C.greenPale : C.surface, border: `1px solid ${fait ? C.greenBord : C.bord}`
+            }
+          },
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: { fontSize: 14, fontWeight: 700, color: C.texte } }, f.prenoms.join(" et ")),
+              h("div", { style: { fontSize: 12, color: C.gray, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } },
+                f.eleve.parent || "Parent", " • ", f.eleve.tel)),
+            fait
+              ? h("button", {
+                  onClick: () => marquer(f.cle, false), title: "Marquer comme non envoyé",
+                  style: { background: "none", border: "none", color: C.green, fontWeight: 800, fontSize: 13, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }
+                }, "✓ Envoyé")
+              : h("a", {
+                  href: vide ? undefined : lienWhatsAppFoyer(f.eleve, corps),
+                  target: "_blank", rel: "noopener",
+                  onClick: e => { if (vide) { e.preventDefault(); signalerInfo("Écrivez d'abord le message."); return; } marquer(f.cle, true); },
+                  style: {
+                    background: C.whatsapp, color: "#fff", borderRadius: 10, padding: "9px 12px", fontSize: 13,
+                    fontWeight: 700, textDecoration: "none", whiteSpace: "nowrap", opacity: vide ? 0.5 : 1
+                  }
+                }, "💬 Envoyer"));
+        })),
+
+      sansNumero.length > 0 && h("div", {
+        style: { marginTop: 12, padding: "10px 12px", borderRadius: 10, background: C.orangePale, border: `1px solid ${C.orangeBord}`, fontSize: 12.5, color: C.orange, lineHeight: 1.5 }
+      }, "⚠️ Sans numéro de téléphone : ", h("b", null, sansNumero.map(f => f.prenoms.join(" et ")).join(", ")),
+        ". Ajoutez-le dans la fiche de l'élève."),
+
+      h("div", { style: { marginTop: 16 } },
+        h(BtnSecondary, { label: copie ? "✓ Message copié" : "📋 Copier le message (pour un groupe WhatsApp)", onClick: copierMessage, full: true }))));
+}
 // ─── FORMULAIRE GROUPE ────────────────────────────────────────
 function FormulaireGroupe({
   initial,
@@ -3339,6 +3582,8 @@ function ModuleAppel({
   const [saveCR, setSaveCR] = useState(false);
   const [enAttente, setEnAttente] = useState(fileAppels.lire().length);
   const [videsOuverts, setVidesOuverts] = useState(false);
+  // Groupe dont on prévient tous les parents (professeur absent).
+  const [msgGroupe, setMsgGroupe] = useState(null);
   const enLigne = useEnLigne();
   const elevesMap = {};
   eleves.forEach(e => {
@@ -3474,7 +3719,10 @@ function ModuleAppel({
   const avecJour = groupesTenus.filter(g => g.jour);
   const aucunCeJour = avecJour.length > 0 && avecJour.every(horsJour);
   const groupesVides = groupes.filter(g => (g.eids || []).length === 0);
-  if (etape === "groupes") return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+  const fenetreMsg = msgGroupe && h(FenetreMessageGroupe, {
+    groupe: msgGroupe, elevesMap, profs, dateInitiale: date, onClose: () => setMsgGroupe(null)
+  });
+  if (etape === "groupes") return /*#__PURE__*/React.createElement("div", null, fenetreMsg, /*#__PURE__*/React.createElement("div", {
     style: {
       background: C.navyPale,
       border: `1px solid ${C.bord}`,
@@ -3624,7 +3872,15 @@ function ModuleAppel({
         fontSize: 16,
         fontFamily: "inherit"
       }
-    }, "✏️"));
+    }, "✏️"), h("button", {
+      onClick: () => setMsgGroupe(g),
+      title: "Prévenir tous les parents (professeur absent)",
+      "aria-label": "Prévenir tous les parents",
+      style: {
+        background: C.surface, border: `1px solid ${C.bord}`, borderRadius: 14,
+        padding: "0 12px", cursor: "pointer", fontSize: 16, fontFamily: "inherit"
+      }
+    }, "📢"));
   }), groupesVides.length > 0 && h("div", { style: { marginTop: 14 } },
     h("button", {
       onClick: () => setVidesOuverts(v => !v),
@@ -3837,7 +4093,7 @@ function ModuleAppel({
     month: "long"
   });
   const absents = (grp.eids || []).filter(eid => pres[eid] && pres[eid] !== "present");
-  return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+  return /*#__PURE__*/React.createElement("div", null, fenetreMsg, /*#__PURE__*/React.createElement("div", {
     style: {
       display: "flex",
       gap: 8,
@@ -4130,7 +4386,18 @@ function ModuleAppel({
         }
       }, st === "present" ? "✅" : st === "absent_j" ? "📋" : "❌", " ", e.prenom);
     })));
-  })), onglet === "parents" && /*#__PURE__*/React.createElement("div", null, alertesAbs.length > 0 && h("div", {
+  })), onglet === "parents" && /*#__PURE__*/React.createElement("div", null, h("button", {
+    onClick: () => setMsgGroupe(grp),
+    style: {
+      width: "100%", display: "flex", alignItems: "center", gap: 12, textAlign: "left", marginBottom: 16,
+      background: C.goldPale, border: `1px solid ${C.goldBord}`, borderRadius: 14, padding: "12px 14px",
+      cursor: "pointer", fontFamily: "inherit"
+    }
+  }, h("span", { style: { fontSize: 22 } }, "📢"),
+    h("span", { style: { flex: 1 } },
+      h("span", { style: { display: "block", fontSize: 14.5, fontWeight: 800, color: C.texte } }, "Prévenir tous les parents du groupe"),
+      h("span", { style: { display: "block", fontSize: 12, color: C.gray, marginTop: 2 } }, "Professeur absent, cours annulé ou reporté — un message WhatsApp à chaque famille")),
+    h("span", { style: { color: C.gold, fontSize: 20 } }, "›")), alertesAbs.length > 0 && h("div", {
     style: { display: "flex", flexDirection: "column", gap: 10, marginBottom: 18 }
   }, h("div", { style: { fontSize: 13, fontWeight: 800, color: C.red } }, "🚨 Absences répétées"),
     alertesAbs.map(a => h(CarteAlerteAbsences, { key: a.eleve.id, eleve: a.eleve, dates: a.dates, palier: a.palier, refDate: date }))),
